@@ -1,0 +1,140 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:   # adds a "Run workflow" button on GitHub
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: 24
+
+jobs:
+  build:
+    name: 1. Build frontend and backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Build backend
+        working-directory: backend
+        run: npm ci && npm run build
+      - name: Build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+
+  test:
+    name: 2. Automated tests
+    needs: build
+    runs-on: ubuntu-latest
+    services:
+      postgres:   # a temporary database for the integration tests
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: labtrack
+          POSTGRES_PASSWORD: ci_password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d labtrack"
+          --health-interval 5s
+          --health-retries 20
+    env:
+      DB_HOST: localhost
+      DB_USER: postgres
+      DB_PASSWORD: ci_password
+      JWT_SECRET: ci-secret
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Backend unit tests
+        working-directory: backend
+        run: npm ci && npm test
+      - name: Load database schema
+        run: psql -h localhost -U postgres -d labtrack -v ON_ERROR_STOP=1 -f database/init.sql
+        env:
+          PGPASSWORD: ci_password
+      - name: Backend integration tests
+        working-directory: backend
+        run: npm run test:integration
+      - name: Frontend tests
+        working-directory: frontend
+        run: npm ci && npm test
+
+  docker:
+    name: 3. Docker build and push (${{ matrix.service }})
+    needs: test
+    # Pull requests are only built and tested; images are published from main
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [database, backend, frontend]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.service }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/labtrack-${{ matrix.service }}:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/labtrack-${{ matrix.service }}:${{ github.sha }}
+
+  deploy:
+    name: 4. Deploy to Kubernetes
+    needs: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Create Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: labtrack
+          config: kind-cluster.yaml
+      - name: Use the images built from this commit
+        run: node scripts/set-image-owner.js "$OWNER" "$GITHUB_SHA"
+        env:
+          OWNER: ${{ secrets.DOCKERHUB_USERNAME }}
+      - name: Deploy and wait until everything is ready
+        run: |
+          kubectl apply -f k8s/
+          kubectl rollout status -n labtrack statefulset/database --timeout=180s
+          kubectl rollout status -n labtrack deployment/backend --timeout=180s
+          kubectl rollout status -n labtrack deployment/frontend --timeout=180s
+      - name: Show pods and services
+        run: kubectl get pods,svc -n labtrack -o wide
+      - name: Check frontend, backend and database connection
+        run: curl --fail --retry 5 --retry-all-errors http://localhost:30080/api/health
+      - name: Selenium tests against the cluster
+        working-directory: selenium-tests
+        run: npm ci && npm run test:k8s
+        env:
+          HEADLESS: "true"
+      - name: Show details if something failed
+        if: failure()
+        run: |
+          kubectl describe pods -n labtrack
+          kubectl logs -n labtrack -l app=backend --tail=50
+      - name: Save Selenium screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: selenium-screenshots
+          path: selenium-tests/screenshots
+          if-no-files-found: ignore

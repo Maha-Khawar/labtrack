@@ -1,0 +1,22 @@
+# Normal settings go in a ConfigMap, passwords go in a Secret
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: labtrack-config
+  namespace: labtrack
+data:
+  DB_HOST: database
+  DB_PORT: "5432"
+  DB_NAME: labtrack
+  DB_USER: labtrack
+---
+# Demo values only. A real project would not keep real secrets in Git.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: labtrack-secret
+  namespace: labtrack
+type: Opaque
+stringData:
+  DB_PASSWORD: labtrack_password
+  JWT_SECRET: kubernetes-demo-secret

@@ -1,0 +1,60 @@
+name: labtrack
+
+services:
+  database:
+    build: ./database
+    image: ${DOCKERHUB_USERNAME:-local}/labtrack-database:latest
+    environment:
+      POSTGRES_DB: labtrack
+      POSTGRES_USER: labtrack
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-labtrack_password}
+    ports:
+      # 5433 on your machine, because your own PostgreSQL already uses 5432
+      - "5433:5432"
+    volumes:
+      # Named volume: the data survives "docker compose down"
+      - db_data:/var/lib/postgresql/data
+    networks: [labtrack-net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U labtrack -d labtrack"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  backend:
+    build: ./backend
+    image: ${DOCKERHUB_USERNAME:-local}/labtrack-backend:latest
+    environment:
+      PORT: 4000
+      DB_HOST: database   # the service name above works as a hostname
+      DB_PORT: 5432
+      DB_NAME: labtrack
+      DB_USER: labtrack
+      DB_PASSWORD: ${DB_PASSWORD:-labtrack_password}
+      JWT_SECRET: ${JWT_SECRET:-compose-secret-change-me}
+    ports:
+      - "4000:4000"
+    networks: [labtrack-net]
+    depends_on:
+      database:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    image: ${DOCKERHUB_USERNAME:-local}/labtrack-frontend:latest
+    ports:
+      - "8080:80"
+    networks: [labtrack-net]
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  labtrack-net:
+    driver: bridge
+
+volumes:
+  db_data:
